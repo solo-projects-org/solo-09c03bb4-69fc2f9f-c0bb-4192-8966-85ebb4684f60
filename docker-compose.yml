@@ -1,0 +1,29 @@
+services:
+  dpo-coordinator:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: dpo-coordinator:1.0.0
+    container_name: dpo-coordinator
+    # The process listens on both common API ports (same coordinator).
+    ports:
+      - "8080:8080"
+      - "8000:8000"
+    environment:
+      DPO_HOST: "0.0.0.0"
+      DPO_PORTS: "8080,8000"
+      DPO_LOG_LEVEL: "INFO"
+    # The 4096x64 / 512 pairs x length 512 scenario is designed to stream
+    # micro-batches within this budget (measured peak RSS ~40-70 MiB).
+    mem_limit: 128m
+    restart: "no"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3); sys.exit(0 if r.status == 200 else 1)"
+      interval: 10s
+      timeout: 5s
+      start_period: 25s
+      retries: 12
