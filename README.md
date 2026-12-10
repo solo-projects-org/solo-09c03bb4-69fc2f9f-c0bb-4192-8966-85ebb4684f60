@@ -51,10 +51,14 @@ Docker Compose（`mem_limit: 128m`，同时监听 `8080` 与 `8000`）。
 | 1 | 0.6931471806 (= ln2) | 0.5000000000 |
 | 2 | **0.2138249429 → 0.213825** | **0.8391249675 → 0.839125** |
 
-服务默认以 float32 分块计算、float64 累加权重/梯度，锚点第二步实测
-`loss=0.213824928`、`W[0,1]=0.839124927`，与题给值偏差 < 5e-8（要求 ≤1e-5）。
-若需要完全 float64 路径，可在导入后设置
-`dpo_coordinator.math_core.COMPUTE_DTYPE = np.float64`（自检的有限差分即如此）。
+服务默认以 float64 分块计算（权重/梯度亦为 float64），锚点第二步实测
+`loss=0.2138249429`、`W[0,1]=0.8391249675`，与题给值逐位一致。前向在
+log-softmax 不变性下按列下界平移权重行（`w - w.min(axis=0)`），因此当权重
+行带有巨大公共偏移（如 `1e18`）或提交极小学习率（如 `1e-7`）的微步时，
+delta 仍不丢有效位：`[[1e18,10],[1e18,0]]` 起按题面锚点提交一步后，
+无状态评估得到 `delta=4e-7`（误差 ≤1e-12）。如需完全使用 float32 路径可设置
+`dpo_coordinator.math_core.COMPUTE_DTYPE = np.float32`（精度会下降，锚点仍
+在 1e-5 内）；自检的有限差分显式使用 float64。
 
 ## 2. 启动
 
@@ -171,11 +175,15 @@ Content-Type: application/json
 * 也接受题面简写风格的位置序列：
   `"chosen": {"positions": [[[1,2], 0], [[9,9], 1]], "mask": [1,0]}`，
   或直接把回复写成 `[[h_vector, token_id], ...]`。
+* **空回复**（有效位为空）显式允许：`{"h": [], "token_ids": [], "mask": []}`、
+  `{"h": [], "token_ids": []}`、`{"positions": []}` 或 `[]`，其回复分为 0、
+  梯度为 0；这四种写法在指纹上视为同一内容（见下）。
 
 校验规则（任一不满足 → 整个微批 `400 invalid_input`，**状态不变**）：
 `h` 每行长度等于开步时的 `D`；`token_ids` 长度等于位置数且词号在 `[0,V)`；
 `mask` 长度一致且元素为 0/1；隐向量有限；对号属于开步集合；同批/跨批
-`pair_id` 不与已收内容冲突。
+`pair_id` 不与已收内容冲突。另外，若某对的 logits/softmax、损失、delta 或
+梯度出现非有限值（数值溢出），同样整批 `400` 且状态不变。
 
 响应：
 
@@ -184,10 +192,17 @@ Content-Type: application/json
  "received_pair_ids": [0], "missing_pair_ids": []}
 ```
 
-**重传去重**：同一 `pair_id` 且内容指纹（规范化 float64/int64/uint8 的
-BLAKE2b）一致 → 计为 `duplicates`，梯度只单计一次；同号不同内容 →
-`409 conflict`，整批拒绝、原数据与累计梯度不动。微批为事务：全部对先校验/
-计算，再合并。并发请求由全局锁串行化合并，多机同时投递同一对也安全。
+**重传去重**：同一 `pair_id` 且内容指纹一致 → 计为 `duplicates`，梯度只单计
+一次；同号不同内容 → `409 conflict`，整批拒绝、原数据与累计梯度不动。指纹
+只覆盖**有效位**（`mask==1`）的 `(h, token_id)`：增删/改动零掩码位不算内容
+变化；`h` 按精确 float64 字节、词号按 int64 参与哈希，任何真实的数值差异都会
+判为冲突。**空回复**在 JSON、DPC1 float32、DPC1 float64 下都规范化为同一种
+编码（`T=0` 空内容），因此跨格式“空回复重传”计为 duplicate 而非 409。非空
+回复若以不同 dtype 传输，float32 量化后的值与 float64 值可能不同——这属于
+真实内容差异，会判 409（客户端应保持同一 dtype 重传）。微批为事务：全部对先
+校验/计算，再合并；若任一对的分数/损失/梯度非有限，整批 4xx。并发请求由锁
+串行化合并，多机同时投递同一对也安全；逐对计算在锁外进行，慢速/停滞的
+DPC1 流不会阻塞 `/health`、`/api/v1/state` 或独立评估。
 
 > 大负载请用二进制编码（见 §4），避免 JSON 浮点对象在 128 MiB 容器内膨胀。
 
@@ -237,12 +252,18 @@ POST /api/v1/steps/{sid}/abort
 | 提交时缺对 | 409 | `missing_pairs` | 否（步仍开） |
 | 同对重传内容冲突 / 批内同号冲突 | 409 | `conflict` | 否（整批回滚） |
 | 重复开空集/重复对号/β、lr 非法 | 400 | `invalid_input` | 否 |
-| 形状/长度/词号越界/掩码非法/NaN | 400 | `invalid_input` | 否 |
+| 形状/长度/词号越界/掩码非法/NaN 隐向量 | 400 | `invalid_input` | 否 |
 | 对号不在声明集合 | 400 | `invalid_input` | 否 |
+| 单对分数/损失/梯度非有限（溢出） | 400 | `invalid_input` | 否（整批回滚） |
+| 提交时梯度/新权重非有限 | 400 | `numeric_overflow` | 否（步仍开，权重不变） |
+| 权重含 NaN/Inf | 400 | `invalid_input` | 否 |
 | 未知/已结束 step id | 404 | `not_found` | — |
-| JSON 解析失败 / 二进制截断或魔数错 | 400 | `invalid_input` | 否 |
+| JSON 解析失败 / 二进制截断、魔数错、长度失配、尾随字节 | 400 | `invalid_input` | 否 |
 
-服务对任何请求异常都返回 JSON 错误而不退出；异常堆栈写入容器日志。
+服务对任何请求异常都返回 JSON 错误而不退出；异常堆栈写入容器日志。凡在
+解析请求体之前就拒收的请求（如重复开步 409、未知路由 404），服务都会按
+`Content-Length` 丢弃未读请求体；只有无法在限定时间内排空（对端停滞或提前
+断开）时才关闭该连接，已成功消费完整声明长度的连接可继续复用。
 
 ## 4. DPC1 二进制微批协议（流式，省内存）
 
@@ -260,32 +281,46 @@ dtype_code: 0 = float32(<f4>), 1 = float64(<f8>)
 ```
 
 服务端**逐对流式读取、逐块计算**，不缓存整个请求体；每批只保留一个
-`V×D` 的批次梯度累加器。Python 客户端可用
+`V×D` 的批次梯度累加器。请求体按 `Content-Length` 精确分帧：读取绝不越过
+声明长度，因此响应后同一 keep-alive 连接上的下一个请求不会被本请求的字节
+污染。以下情形一律 400 且步状态不变：
+
+* 魔数/版本/dtype 错、声明对数或维度为负/越界；
+* 读取的数据短于声明长度（截断）；
+* 解析完声明对数后，声明的 `Content-Length` 内仍有剩余字节（长度失配）；
+* 词号越界、掩码非 0/1、隐向量含 NaN/Inf。
+
+若截断/坏包发生时声明长度内的大部分字节尚未到达，服务会有限度地排空剩余
+字节（5s 宽限，超过 256 MiB 直接断开），保证发满声明长度后同连接可继续使用。
+
+Python 客户端可用
 `dpo_coordinator.binary.encode_batch(pairs, dtype="<f4")` 编码（见
-`tests/verify_scale.py`）。
+`tests/verify_scale.py`）。空回复编码为 `T=0, D=0` 后跟空的词号/掩码数组
+（读取端也接受 `T=0, D=<step D>`），在指纹上与 JSON 空回复等价。
 
 ## 5. 验证
 
 | 脚本 | 作用 | 结果 |
 |---|---|---|
-| `python -m dpo_coordinator.selftest` | 锚点数值、有限差分梯度、状态机拒收、拆批/换序/重传/掩码不变性 | 33 项全过 |
-| `python3 tests/verify_anchor.py` | 黑盒 HTTP 复现题面两步锚点（可 `--base-url http://127.0.0.1:8080` 打 Compose） | 通过，loss=0.21382493、W[0,1]=0.83912493 |
+| `python -m dpo_coordinator.selftest` | 锚点数值、有限差分梯度、状态机拒收、拆批/换序/重传/掩码不变性、大偏移微步、空回复跨格式去重、非有限值守卫 | 全部通过 |
+| `python3 tests/verify_anchor.py` | 黑盒 HTTP 复现题面两步锚点（可 `--base-url http://127.0.0.1:8080` 打 Compose） | 通过，loss=0.2138249429、W[0,1]=0.8391249675 |
 | `python3 tests/verify_lifecycle.py` | 36 项 HTTP 契约/拒收/不变性/二进制/18 线程并发去重 | 全过 |
-| `python3 tests/verify_scale.py` | 4096×64、512 对、长 512、float32 二进制微批（8 对/批）、RSS<128MiB、与独立梯度对账 | **通过**：服务峰值 `ru_maxrss=94.98 MiB`、稳态 VmRSS≈58–60 MiB；64 个微批 HTTP 单批约 0.65–1.3s；提交 W 与客户端独立累计梯度最大差 `1.2e-11`，损失一致 |
+| `python3 tests/verify_robustness.py` | 原始 socket 验证 DPC1 截断/坏包/长度失配/尾随字节/连接复用、停滞流不阻塞状态与独立评估、跨格式空回复去重、非有限值 4xx、大偏移 4e-7 锚点 | 36 项全过 |
+| `python3 tests/verify_scale.py` | 4096×64、512 对、长 512、float32 二进制微批（8 对/批）、RSS<128MiB、与独立梯度对账 | **通过**：服务峰值 `ru_maxrss≈97 MiB`、稳态 VmRSS≈62 MiB；512 个微批 HTTP 单批约 1.0–1.5s；提交 W 与客户端独立累计梯度一致 |
 | `bash scripts/verify_all.sh` | 依次跑上述除全量规模外的套件 | — |
 
-全量规模（评测机 2 CPU 配额、f32 分块 1024、64 个微批、`lr=1e-3`）：
-服务峰值 `ru_maxrss` **94.98 MiB**（< 128 MiB 上限，稳态 VmRSS 约 58 MiB）；
-脚本端到端 302s 中约一半时间是测试进程在本地用同一数学库做独立梯度对账，
-服务端每个 8 对微批的 HTTP 处理仅约 0.65–1.3s。提交权重与独立流式累计
-梯度 `allclose`（最大绝对差 `1.2e-11`）。`--quick` 为 32 对/长 64 的冒烟。
+全量规模（本机 8 CPU、f64 分块 256、64 个微批、`lr=1e-3`）：
+服务峰值 `ru_maxrss` **≈97 MiB**（< 128 MiB 上限，稳态 VmRSS 约 62 MiB）；
+服务端每个 8 对微批的 HTTP 处理约 1.0–1.5s。提交权重与独立流式累计
+梯度一致。`--quick` 为 32 对/长 64 的冒烟。
 
 对已启动的 Compose 服务跑黑盒：
 
 ```bash
-python3 tests/verify_anchor.py  --base-url http://127.0.0.1:8080
-python3 tests/verify_lifecycle.py --base-url http://127.0.0.1:8080
-python3 tests/verify_scale.py    --base-url http://127.0.0.1:8080 --no-check-gradient
+python3 tests/verify_anchor.py     --base-url http://127.0.0.1:8080
+python3 tests/verify_lifecycle.py  --base-url http://127.0.0.1:8080
+python3 tests/verify_robustness.py --base-url http://127.0.0.1:8080
+python3 tests/verify_scale.py      --base-url http://127.0.0.1:8080 --no-check-gradient
 ```
 
 （测试客户端 `tests/dpo_client.py` 仅用标准库；二进制/规模脚本需要 NumPy。）
@@ -305,6 +340,7 @@ tests/
   dpo_client.py        # 纯标准库客户端 + 子进程启动器
   verify_anchor.py     # 题面锚点黑盒
   verify_lifecycle.py  # 契约/拒收/不变性/并发
+  verify_robustness.py # 原始 socket：分帧/连接复用/停滞流/非有限值/大偏移
   verify_scale.py      # 4096x64 / 512 对 / 512 长 / 128MiB
 scripts/run_local.sh
 vendor/            # 离线 NumPy wheel（Docker 构建兜底）
@@ -315,12 +351,18 @@ Dockerfile  docker-compose.yml  requirements.txt  .dockerignore
 
 * **冻结参考**：参考权重只在空闲时经 `sync-reference`（或显式 PUT）改变；
   开步期间任何权重写操作都被拒绝，从协议层面杜绝“步内换参考撕裂同步”。
-* **单计与幂等**：对号集在开步固定；内容指纹 + 锁内检查使重传同对只计一次，
-  冲突即整批拒绝；批事务保证“拒收保原状”。
+* **单计与幂等**：对号集在开步固定；有效位内容指纹 + 锁内检查使重传同对只计
+  一次，冲突即整批拒绝；批事务保证“拒收保原状”。
+* **数值稳健**：前向按 `w - w.min(axis=0)` 平移（log-softmax 不变），大公共
+  偏移下 delta 仍保留低阶位；默认 float64 计算使 `lr=1e-7` 的微步可见；任何
+  非有限的分数/损失/梯度都在合并前拒绝，提交时再校验新权重。
 * **顺序无关**：每对梯度独立计算后求和（float64 累加），拆批/换序只改变
   浮点结合顺序（实测 ~1e-19），零掩码位在索引阶段即剔除，增删不影响结果。
 * **内存**：不保存任何原始隐向量；微批到达即算完梯度并入累加器；数学按
   位置分块，`(chunk,V)` 临时数组有界；二进制流式解析；服务基线 RSS 约
   36–45 MiB，满规格峰值 < 128 MiB。
-* **并发**：`ThreadingHTTPServer` + 单把可重入锁保护状态合并；数学在锁内
-  使用当前权重引用，提交以新数组替换权重，在途读者不会看到半步更新。
+* **并发**：`ThreadingHTTPServer` + 单把可重入锁保护状态合并；逐对解析/计算
+  在锁外完成，只有短小的合并临界区持锁，因此慢速或停滞的 DPC1 上传不会
+  阻塞健康检查、状态查询或独立评估。微批在合并时会按实时状态重新核对重复/
+  冲突，并发重复投递仍只计一次。提交以新数组替换权重，在途读者不会看到
+  半步更新。

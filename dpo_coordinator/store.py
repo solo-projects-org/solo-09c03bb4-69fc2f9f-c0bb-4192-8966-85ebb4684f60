@@ -13,15 +13,21 @@ Hard rules enforced here:
 * Reference sync (and any weight mutation) is rejected while a step is OPEN;
   the step's reference snapshot is therefore frozen for the whole step.
 * Commit is rejected unless every pair id declared at open has been received;
-  nothing is mutated on rejection.
-* A retransmitted pair with identical content is accepted once (counted once);
-  the same pair id with different content is a conflict and the whole batch is
-  rejected without touching existing state.
+  nothing is mutated on rejection.  A commit whose resulting weights or
+  gradient would be non-finite is rejected the same way.
+* A retransmitted pair with the same *valid* content is accepted once
+  (counted once); the same pair id with different content is a conflict and
+  the whole batch is rejected without touching existing state.  Zero-mask
+  padding positions are not content, and an empty reply has one canonical
+  encoding regardless of JSON / DPC1 float32 / DPC1 float64 framing.
 * Malformed/illegal input raises before any state merge; a micro-batch is
-  transactional (all pairs validated and computed, then merged).
-* Gradient contributions are accumulated per unique pair in arrival order;
-  splitting, reordering and retransmitting only change floating-point
-  summation order, never the mathematical result.
+  transactional (all pairs validated and computed, then merged).  If any
+  pair's score/loss/gradient is non-finite the batch is rejected with a 4xx
+  and no state changes.
+* Per-pair math runs outside the coordinator lock: a slow or stalled DPC1
+  stream never blocks /health, /api/v1/state or standalone evaluation.  Only
+  the short merge itself is serialised; concurrent duplicate delivery is
+  re-checked at merge time so a pair's gradient is still counted once.
 """
 
 from __future__ import annotations
@@ -30,12 +36,19 @@ import math
 import threading
 import time
 import uuid
-from dataclasses import asdict
 from typing import Any
 
 import numpy as np
 
-from .math_core import PairData, PairResult, pair_fingerprint, pair_loss_and_grad
+from .math_core import (
+    NumericError,
+    PairData,
+    PairResult,
+    Reply,
+    pair_fingerprint,
+    pair_loss_and_grad,
+    prepare_weights,
+)
 
 
 class DPOError(Exception):
@@ -130,15 +143,27 @@ def parse_weights(obj: Any) -> np.ndarray:
     w = np.asarray(rows, dtype=np.float64)
     if w.ndim != 2 or w.shape[0] == 0 or w.shape[1] == 0:
         raise ValidationError("weights must be 2D V x D with V,D >= 1")
+    if not np.all(np.isfinite(w)):
+        raise ValidationError("weights contain non-finite values")
     return w
 
 
-def _build_reply(h_raw: Any, t_raw: Any, m_raw: Any, v_size: int, d_size: int, where: str):
-    from .math_core import Reply
-
-    if not isinstance(h_raw, list) or len(h_raw) == 0:
-        raise ValidationError(f"{where}: hidden vectors must be a non-empty list of D-vectors")
+def _build_reply(h_raw: Any, t_raw: Any, m_raw: Any, v_size: int, d_size: int, where: str) -> Reply:
+    if not isinstance(h_raw, list):
+        raise ValidationError(f"{where}: hidden vectors must be a list of D-vectors")
     t_len = len(h_raw)
+    if t_len == 0:
+        # Empty reply: canonical (0, D) shape in every input format.
+        if t_raw is not None:
+            if not isinstance(t_raw, list) or len(t_raw) != 0:
+                raise ValidationError(f"{where}: token_ids must be empty for an empty reply")
+        if m_raw is not None:
+            if not isinstance(m_raw, list) or len(m_raw) != 0:
+                raise ValidationError(f"{where}: mask must be empty for an empty reply")
+        return Reply(h=np.zeros((0, d_size), dtype=np.float64),
+                     tokens=np.zeros((0,), dtype=np.int64),
+                     mask=np.zeros((0,), dtype=np.uint8))
+
     h_rows: list[list[float]] = []
     for j, row in enumerate(h_raw):
         if not isinstance(row, list) or len(row) != d_size:
@@ -155,12 +180,14 @@ def _build_reply(h_raw: Any, t_raw: Any, m_raw: Any, v_size: int, d_size: int, w
     h = np.asarray(h_rows, dtype=np.float64)
 
     if not isinstance(t_raw, list) or len(t_raw) != t_len:
-        raise ValidationError(f"{where}: token_ids length ({None if t_raw is None else len(t_raw)}) "
-                              f"must match sequence length {t_len}")
+        raise ValidationError(
+            f"{where}: token_ids length ({None if t_raw is None else len(t_raw)}) "
+            f"must match sequence length {t_len}"
+        )
     tokens = np.empty(t_len, dtype=np.int64)
     for j, t in enumerate(t_raw):
         if isinstance(t, bool) or not isinstance(t, int):
-            if isinstance(t, float) and t.is_integer():
+            if isinstance(t, float) and math.isfinite(t) and t.is_integer():
                 t = int(t)
             else:
                 raise ValidationError(f"{where}: token id at position {j} must be an integer")
@@ -191,8 +218,10 @@ def _build_reply(h_raw: Any, t_raw: Any, m_raw: Any, v_size: int, d_size: int, w
 
 def _parse_positions(positions: Any, mask_raw: Any, v_size: int, d_size: int, where: str):
     """Accept the prose-style encoding ``[[h_vector, token_id], ...]``."""
-    if not isinstance(positions, list) or len(positions) == 0:
-        raise ValidationError(f"{where}: positions must be a non-empty list of [hidden, token]")
+    if not isinstance(positions, list):
+        raise ValidationError(f"{where}: positions must be a list of [hidden, token]")
+    if len(positions) == 0:
+        return _build_reply([], [], mask_raw, v_size, d_size, where)
     h_rows: list[list[float]] = []
     tokens: list[int] = []
     for j, item in enumerate(positions):
@@ -208,7 +237,7 @@ def _parse_positions(positions: Any, mask_raw: Any, v_size: int, d_size: int, wh
             row.append(float(x))
         h_rows.append(row)
         if isinstance(tok, bool) or not isinstance(tok, int):
-            if isinstance(tok, float) and tok.is_integer():
+            if isinstance(tok, float) and math.isfinite(tok) and tok.is_integer():
                 tok = int(tok)
             else:
                 raise ValidationError(f"{where}: position {j} token must be integer")
@@ -220,9 +249,11 @@ def _parse_positions(positions: Any, mask_raw: Any, v_size: int, d_size: int, wh
 
 def parse_reply(obj: Any, v_size: int, d_size: int, where: str):
     if isinstance(obj, list):
+        if len(obj) == 0:
+            return _build_reply([], [], None, v_size, d_size, where)
         # Bare prose-style list of [h, token] pairs.
-        if obj and all(isinstance(p, (list, tuple)) and len(p) == 2 and isinstance(p[0], list)
-                       for p in obj):
+        if all(isinstance(p, (list, tuple)) and len(p) == 2 and isinstance(p[0], list)
+               for p in obj):
             return _parse_positions(obj, None, v_size, d_size, where)
         raise ValidationError(f"{where}: reply list must be positions [hidden, token]")
     if not isinstance(obj, dict):
@@ -235,7 +266,7 @@ def parse_reply(obj: Any, v_size: int, d_size: int, where: str):
     if h_raw is None:
         raise ValidationError(f"{where}: missing hidden vectors (accepted keys: {', '.join(_H_KEYS)})")
     t_raw = _first(obj, _T_KEYS)
-    if t_raw is None:
+    if t_raw is None and not (isinstance(h_raw, list) and len(h_raw) == 0):
         raise ValidationError(f"{where}: missing token ids (accepted keys: {', '.join(_T_KEYS)})")
     m_raw = _first(obj, _M_KEYS)
     return _build_reply(h_raw, t_raw, m_raw, v_size, d_size, where)
@@ -281,30 +312,48 @@ def parse_beta_lr(body: dict, *, require: bool = True) -> tuple[float, float]:
 # Batch transaction
 # ---------------------------------------------------------------------------
 
-class BatchTx:
-    """Accumulates one micro-batch; merges into the step only on success."""
+class StepView:
+    """Immutable per-batch snapshot used while computing outside the lock."""
 
-    def __init__(self, coord: "Coordinator", step: dict):
-        self.coord = coord
-        self.step = step
-        v_size, d_size = step["V"], step["D"]
-        self.grad_sum = np.zeros((v_size, d_size), dtype=np.float64)
-        self.loss_sum = 0.0
-        self.new_count = 0
+    __slots__ = ("step_id", "V", "D", "beta", "declared", "received_fp",
+                 "prepared_cur", "prepared_ref")
+
+    def __init__(self, step: dict):
+        self.step_id = step["id"]
+        self.V = step["V"]
+        self.D = step["D"]
+        self.beta = step["beta"]
+        self.declared = frozenset(step["id_map"].keys())
+        self.received_fp = {k: v["fp"] for k, v in step["received"].items()}
+        # Only fingerprints are needed here; the prepared weights are shared
+        # read-only snapshots frozen at step open.
+        self.prepared_cur = step["prepared_cur"]
+        self.prepared_ref = step["prepared_ref"]
+
+
+class BatchTx:
+    """Accumulates one micro-batch; merges into the step only on success.
+
+    Pair validation and gradient math happen without holding the coordinator
+    lock.  ``merge`` re-validates duplicates/conflicts against the live step
+    under the lock, then applies the whole batch or nothing.
+    """
+
+    def __init__(self, view: StepView):
+        self.view = view
+        self.entries: list[tuple[Any, Any, bytes, dict, np.ndarray]] = []
         self.dup_count = 0
-        self.added: list[tuple[Any, Any, bytes, dict]] = []
         self._local_fp: dict[Any, bytes] = {}
 
     def add(self, pair: PairData) -> None:
-        step = self.step
-        if pair.key not in step["id_map"]:
+        view = self.view
+        if pair.key not in view.declared:
             raise ValidationError(
-                f"pair_id {pair.pair_id!r} is not in the declared pair-id set "
-                f"{step['pair_ids']!r}"
+                f"pair_id {pair.pair_id!r} is not in the declared pair-id set"
             )
-        existing = step["received"].get(pair.key)
-        if existing is not None:
-            if existing["fp"] == pair.fingerprint:
+        snap_fp = view.received_fp.get(pair.key)
+        if snap_fp is not None:
+            if snap_fp == pair.fingerprint:
                 self.dup_count += 1
                 return
             raise ConflictError(
@@ -318,13 +367,15 @@ class BatchTx:
                 return
             raise ConflictError(f"duplicate pair_id {pair.pair_id!r} with conflicting content in batch")
 
-        result: PairResult = pair_loss_and_grad(
-            self.coord.w_cur, self.coord.w_ref, pair, step["beta"]
-        )
-        self.grad_sum += result.gradient
-        self.loss_sum += result.loss
-        self.new_count += 1
-        self._local_fp[pair.key] = pair.fingerprint
+        try:
+            result: PairResult = pair_loss_and_grad(
+                None, None, pair, view.beta,
+                prepared_cur=view.prepared_cur, prepared_ref=view.prepared_ref,
+            )
+        except NumericError as e:
+            raise ValidationError(
+                f"pair {pair.pair_id!r} produced non-finite score/loss/gradient: {e}"
+            ) from None
         stats = {
             "pair_id": pair.pair_id,
             "loss": result.loss,
@@ -334,17 +385,35 @@ class BatchTx:
             "chosen_ref": result.chosen_ref,
             "rejected_ref": result.rejected_ref,
         }
-        self.added.append((pair.key, pair.pair_id, pair.fingerprint, stats))
+        self.entries.append((pair.key, pair.pair_id, pair.fingerprint, stats, result.gradient))
+        self._local_fp[pair.key] = pair.fingerprint
 
-    def commit(self) -> dict:
-        step = self.step
-        for key, pid, fp, stats in self.added:
+    def merge(self, step: dict) -> dict:
+        actions: list[tuple[bool, tuple]] = []
+        for entry in self.entries:
+            key, pid, fp = entry[0], entry[1], entry[2]
+            existing = step["received"].get(key)
+            if existing is None:
+                actions.append((True, entry))
+            elif existing["fp"] == fp:
+                actions.append((False, entry))
+            else:
+                raise ConflictError(
+                    f"pair_id {pid!r} was concurrently received with different content; "
+                    "whole batch rejected (state preserved)"
+                )
+        accepted = 0
+        for is_new, (key, pid, fp, stats, gradient) in actions:
+            if not is_new:
+                self.dup_count += 1
+                continue
             step["received"][key] = {"pair_id": pid, "fp": fp, "stats": stats}
-        step["grad_sum"] += self.grad_sum
-        step["loss_sum"] += self.loss_sum
+            step["grad_sum"] += gradient
+            step["loss_sum"] += stats["loss"]
+            accepted += 1
         step["batch_count"] += 1
         return {
-            "accepted": self.new_count,
+            "accepted": accepted,
             "duplicates": self.dup_count,
             "merged_pairs": len(step["received"]),
         }
@@ -423,6 +492,8 @@ class Coordinator:
             w = self.w_cur if which == "current" else self.w_ref
             if w is None:
                 raise StateError("weights are not initialized", code="weights_not_initialized")
+            if not np.all(np.isfinite(w)):
+                raise StateError("stored weights are non-finite", code="numeric_overflow")
             return {"V": int(w.shape[0]), "D": int(w.shape[1]), "weights": w.tolist()}
 
     # -- steps --------------------------------------------------------------
@@ -448,6 +519,11 @@ class Coordinator:
                 id_keys.append(key)
                 id_map[key] = pid
             beta, lr = parse_beta_lr(body, require=True)
+            try:
+                prepared_cur = prepare_weights(self.w_cur)
+                prepared_ref = prepare_weights(self.w_ref)
+            except NumericError as e:
+                raise StateError(f"cannot prepare weights: {e}", code="numeric_overflow") from None
             sid = body.get("step_id", body.get("id"))
             if sid is not None:
                 if not isinstance(sid, str) or not sid.strip():
@@ -469,6 +545,8 @@ class Coordinator:
                 "loss_sum": 0.0,
                 "batch_count": 0,
                 "created_at": time.time(),
+                "prepared_cur": prepared_cur,
+                "prepared_ref": prepared_ref,
             }
             self.step = step
             self.phase = "open"
@@ -482,7 +560,7 @@ class Coordinator:
     def new_batch_tx(self, sid: str) -> BatchTx:
         with self.lock:
             step = self._require_open(sid)
-            return BatchTx(self, step)
+            return BatchTx(StepView(step))
 
     def ingest_json_batch(self, sid: str, body: dict) -> dict:
         if not isinstance(body, dict):
@@ -494,43 +572,78 @@ class Coordinator:
             raise ValidationError("micro-batch requires a non-empty 'pairs' list")
         with self.lock:
             step = self._require_open(sid)
-            tx = BatchTx(self, step)
-            try:
-                for i, raw in enumerate(raw_pairs):
-                    pair = parse_pair(raw, step["V"], step["D"])
-                    tx.add(pair)
-                info = tx.commit()
-            except Exception:
-                # Transaction is discarded; nothing was merged into step.
-                raise
+            view = StepView(step)
+        # Parse + compute without the lock: unrelated requests stay live.
+        tx = BatchTx(view)
+        for raw in raw_pairs:
+            pair = parse_pair(raw, view.V, view.D)
+            tx.add(pair)
+        with self.lock:
+            step = self._require_open(sid)
+            info = tx.merge(step)
             self.total_batches += 1
             info["step_id"] = sid
             info["received_pair_ids"] = self._received_originals(step)
             info["missing_pair_ids"] = self._missing_originals(step)
             return info
 
-    def ingest_binary_stream(self, sid: str, reader) -> dict:
-        """Read a DPC1 stream from ``reader`` (BinaryReader) and merge atomically."""
-        from .binary import read_header, read_pair
+    def ingest_binary_pipeline(
+        self,
+        sid: str,
+        reader,
+        *,
+        allow_trailing: bool = False,
+        on_pair=None,
+    ) -> dict:
+        """Consume one DPC1 body and merge it atomically.
+
+        The whole pair set is parsed and computed before anything is merged,
+        so any malformed pair, conflict or non-finite result rejects the batch
+        with the step untouched.  ``allow_trailing`` reports (returns
+        ``trailing=True``) instead of rejecting when bytes remain inside the
+        declared Content-Length after the last declared pair.  ``on_pair`` is
+        called with the running accepted count after each pair.
+        """
+        from .binary import read_header, read_pair, BinaryError
 
         with self.lock:
             step = self._require_open(sid)
-            dtype, num_pairs = read_header(reader)
-            if num_pairs == 0:
-                raise ValidationError("binary micro-batch contains zero pairs")
-            tx = BatchTx(self, step)
-            try:
-                for _ in range(num_pairs):
-                    pair = read_pair(reader, dtype, step["V"], step["D"])
-                    tx.add(pair)
-                info = tx.commit()
-            except Exception:
-                raise
+            view = StepView(step)
+        dtype, num_pairs = read_header(reader)
+        if num_pairs == 0:
+            raise ValidationError("binary micro-batch contains zero pairs")
+        tx = BatchTx(view)
+        try:
+            for i in range(num_pairs):
+                pair = read_pair(reader, dtype, view.V, view.D)
+                tx.add(pair)
+                if on_pair is not None:
+                    on_pair(i + 1, num_pairs)
+            if allow_trailing and reader.remaining and reader.remaining > 0:
+                # The body does not match its own header: reject the whole
+                # batch before merging.  The server drains the tail (bounded)
+                # so the connection stays usable; state is untouched.
+                raise ValidationError(
+                    "binary micro-batch has trailing bytes after the declared pairs"
+                )
+        except BinaryError as e:
+            raise ValidationError(str(e)) from None
+        with self.lock:
+            step = self._require_open(sid)
+            info = tx.merge(step)
             self.total_batches += 1
             info["step_id"] = sid
             info["received_pair_ids"] = self._received_originals(step)
             info["missing_pair_ids"] = self._missing_originals(step)
-            return info
+        return info
+
+    def ingest_binary_stream(self, sid: str, reader) -> dict:
+        """Read a DPC1 stream from ``reader`` (BinaryReader) and merge atomically.
+
+        Reading happens outside the coordinator lock; only the final merge is
+        serialised.  A stalled stream therefore cannot block other requests.
+        """
+        return self.ingest_binary_pipeline(sid, reader)
 
     # -- evaluation ---------------------------------------------------------
 
@@ -538,6 +651,8 @@ class Coordinator:
         if requested is None:
             keys = [k for k in step["id_keys"] if k in step["received"]]
         else:
+            if not isinstance(requested, list):
+                raise ValidationError("pair_ids must be a list")
             keys = []
             for pid in requested:
                 key = normalize_pair_id(pid)
@@ -561,10 +676,15 @@ class Coordinator:
             return self._eval_payload(step["beta"], pairs, sid=sid, status="open")
 
     def evaluate_pairs(self, body: dict) -> dict:
+        if not isinstance(body, dict):
+            raise ValidationError("request body must be a JSON object")
         with self.lock:
             if self.w_cur is None or self.w_ref is None:
                 raise StateError("initialize weights before evaluation",
                                   code="weights_not_initialized")
+            w_cur = self.w_cur
+            w_ref = self.w_ref
+            v_size, d_size = w_cur.shape
             beta = body.get("beta", body.get("beta_scale"))
             if beta is None:
                 beta = 1.0
@@ -573,13 +693,26 @@ class Coordinator:
             raw_pairs = body.get("pairs", body.get("items", body.get("data")))
             if not isinstance(raw_pairs, list) or len(raw_pairs) == 0:
                 raise ValidationError("evaluate requires a non-empty 'pairs' list")
-            v_size, d_size = self.w_cur.shape
-            results: list[dict] = []
-            for raw in raw_pairs:
-                pair = parse_pair(raw, v_size, d_size)
-                res = pair_loss_and_grad(self.w_cur, self.w_ref, pair, float(beta))
-                results.append(self._result_stats(res))
-            return self._eval_payload(float(beta), results, sid=None, status="standalone")
+            # Snapshots are taken under the lock; everything below is
+            # allocation-free with respect to coordinator state, so weight
+            # commits can proceed concurrently.
+            try:
+                prep_cur = prepare_weights(w_cur)
+                prep_ref = prepare_weights(w_ref)
+            except NumericError as e:
+                raise StateError(f"cannot evaluate with current weights: {e}",
+                                 code="numeric_overflow") from None
+        beta = float(beta)
+        parsed: list[PairData] = [parse_pair(raw, v_size, d_size) for raw in raw_pairs]
+        results: list[dict] = []
+        for pair in parsed:
+            try:
+                res = pair_loss_and_grad(None, None, pair, beta,
+                                         prepared_cur=prep_cur, prepared_ref=prep_ref)
+            except NumericError as e:
+                raise ValidationError(f"pair {pair.pair_id!r}: non-finite result: {e}") from None
+            results.append(self._result_stats(res))
+        return self._eval_payload(beta, results, sid=None, status="standalone")
 
     @staticmethod
     def _result_stats(res: PairResult) -> dict:
@@ -597,6 +730,10 @@ class Coordinator:
         n = len(pairs)
         loss = sum(p["loss"] for p in pairs) / n if n else None
         delta_mean = sum(p["delta"] for p in pairs) / n if n else None
+        if (loss is not None and not math.isfinite(loss)) or (
+            delta_mean is not None and not math.isfinite(delta_mean)
+        ):
+            raise ValidationError("aggregate evaluation result is non-finite")
         return {
             "ok": True,
             "status": status,
@@ -622,12 +759,24 @@ class Coordinator:
             n = len(step["pair_ids"])
             grad_mean = step["grad_sum"] / n
             lr = step["lr"]
-            # Fresh array assignment: in-flight readers holding the old
-            # weight reference keep using the step's frozen weights.
             w_new = self.w_cur - lr * grad_mean
-            self.w_cur = w_new
             loss_mean = step["loss_sum"] / n
             grad_norm = float(np.linalg.norm(grad_mean))
+            if not (
+                np.all(np.isfinite(grad_mean))
+                and np.all(np.isfinite(w_new))
+                and math.isfinite(loss_mean)
+                and math.isfinite(grad_norm)
+            ):
+                # Reject without touching weights or closing the step.
+                raise ValidationError(
+                    "commit would produce non-finite weights/gradient; step left open "
+                    "and weights unchanged",
+                    code="numeric_overflow",
+                )
+            # Fresh array assignment: in-flight readers holding the old
+            # weight reference keep using the step's frozen weights.
+            self.w_cur = w_new
             result = {
                 "ok": True,
                 "status": "committed",

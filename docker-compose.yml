@@ -13,8 +13,8 @@ services:
       DPO_HOST: "0.0.0.0"
       DPO_PORTS: "8080,8000"
       DPO_LOG_LEVEL: "INFO"
-    # The 4096x64 / 512 pairs x length 512 scenario is designed to stream
-    # micro-batches within this budget (measured peak RSS ~40-70 MiB).
+    # The 4096x64 / 512 pairs x length 512 scenario streams micro-batches
+    # within this budget (measured peak RSS ~62-97 MiB with float64 math).
     mem_limit: 128m
     restart: "no"
     healthcheck:

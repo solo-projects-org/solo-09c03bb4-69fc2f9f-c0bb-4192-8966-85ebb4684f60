@@ -33,6 +33,12 @@ from .store import (
 
 LOG = logging.getLogger("dpo")
 
+# Grace period for flushing the declared-but-unused tail of a malformed
+# request body before closing the connection (seconds).
+_DRAIN_TIMEOUT_S = 5.0
+# Hard cap on an unread body we are willing to drain for connection reuse.
+_MAX_DRAIN_BYTES = 256 * 1024 * 1024
+
 MANIFEST = {
     "service": "dpo-coordinator",
     "version": "1.0.0",
@@ -116,37 +122,46 @@ class DPOHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args) -> None:
         LOG.info("%s - %s", self.address_string(), fmt % args)
 
-    def _send_json(self, status: int, obj: dict | list) -> None:
-        body = json.dumps(obj, allow_nan=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(body)
+    def _content_length(self) -> int:
+        raw = self.headers.get("Content-Length")
+        if raw is None:
+            return 0
+        if self.headers.get("Transfer-Encoding"):
+            # Chunked bodies are not supported; refuse rather than misframe.
+            raise ValidationError("chunked request bodies are not supported; send Content-Length",
+                                  code="length_required", status=411)
+        try:
+            length = int(raw)
+        except (TypeError, ValueError):
+            raise ValidationError("invalid Content-Length header") from None
+        if length < 0:
+            raise ValidationError("negative Content-Length")
+        return length
 
-    def _send_html(self, status: int, html: str) -> None:
-        body = html.encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(body)
-
-    def _error(self, exc: DPOError) -> None:
-        LOG.warning("request failed: %s %s -> %s %s", self.command, self.path, exc.code, exc.detail)
-        self._send_json(exc.status, {"ok": False, "error": exc.code, "detail": exc.detail})
-
-    def _read_json_body(self) -> dict:
-        length = int(self.headers.get("Content-Length") or 0)
-        if length <= 0:
+    def _read_body(self, length: int) -> bytes:
+        """Read exactly ``length`` bytes, never crossing the request boundary."""
+        chunks: list[bytes] = []
+        remaining = length
+        while remaining > 0:
+            chunk = self.rfile.read(remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        self._body_remaining = remaining
+        return b"".join(chunks)
+    def _read_json_body(self, *, allow_empty: bool = False) -> dict:
+        length = self._content_length()
+        if length == 0:
+            if allow_empty:
+                return {}
             raise ValidationError("request body must be a JSON object")
         if length > 512 * 1024 * 1024:
             raise ValidationError("JSON body too large; use DPC1 binary micro-batches",
                                   code="payload_too_large")
-        raw = self.rfile.read(length)
+        raw = self._read_body(length)
+        if len(raw) != length:
+            raise ValidationError("truncated request body")
         try:
             data = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as e:
@@ -154,6 +169,96 @@ class DPOHandler(BaseHTTPRequestHandler):
         if not isinstance(data, dict):
             raise ValidationError("JSON body must be an object")
         return data
+
+    def _discard_request_body(self) -> None:
+        """Consume any unread bytes of the declared body.
+
+        Called after every request (in ``finally``) so an early rejection --
+        e.g. 409 before the body was parsed, or a 404 route -- cannot leave
+        bytes that a later request on the same keep-alive connection would
+        misread as a request line.  Incomplete drains close the connection.
+        """
+        remaining = getattr(self, "_body_remaining", 0)
+        if remaining <= 0:
+            return
+        if remaining > _MAX_DRAIN_BYTES:
+            # Refuse to swallow an enormous unread body; close instead.
+            self.close_connection = True
+            self._body_remaining = 0
+            return
+        try:
+            self.connection.settimeout(_DRAIN_TIMEOUT_S)
+        except OSError:
+            self.close_connection = True
+            self._body_remaining = 0
+            return
+        try:
+            while remaining > 0:
+                chunk = self.rfile.read(min(remaining, 65536))
+                if not chunk:
+                    self.close_connection = True
+                    break
+                remaining -= len(chunk)
+        except (OSError, TimeoutError):
+            self.close_connection = True
+        finally:
+            try:
+                self.connection.settimeout(None)
+            except OSError:
+                pass
+            self._body_remaining = 0
+
+    def _send_json(self, status: int, obj: dict | list) -> None:
+        # Never fail while serialising an error response because of NaN/Inf.
+        body = json.dumps(obj, allow_nan=False).encode("utf-8")
+        self._send_bytes(status, body, "application/json; charset=utf-8")
+
+    def _send_bytes(self, status: int, body: bytes, content_type: str) -> None:
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            # The client went away; close this connection rather than trying
+            # to reuse it for a request whose response never arrived.
+            self.close_connection = True
+
+    def _send_html(self, status: int, html: str) -> None:
+        self._send_bytes(status, html.encode("utf-8"), "text/html; charset=utf-8")
+
+    def _error(self, exc: DPOError) -> None:
+        LOG.warning("request failed: %s %s -> %s %s", self.command, self.path, exc.code, exc.detail)
+        self._send_json(exc.status, {"ok": False, "error": exc.code, "detail": exc.detail})
+
+    def _drain_after_binary_error(self, reader: BinaryReader) -> None:
+        """Best-effort drain of the declared body after a parse error.
+
+        If the declared length is larger than what was sent (and the peer
+        stutters or dies), give up after a short grace period and close the
+        connection instead of occupying a worker indefinitely.  The request
+        has already failed with a 4xx either way; the coordinator state is
+        untouched.
+        """
+        try:
+            self.connection.settimeout(_DRAIN_TIMEOUT_S)
+        except OSError:
+            pass
+        try:
+            reader.drain()
+        except (BinaryError, OSError, TimeoutError):
+            self.close_connection = True
+        finally:
+            self._body_remaining = 0 if reader.remaining is None else max(reader.remaining, 0)
+            if self.close_connection:
+                self._body_remaining = 0
+            try:
+                self.connection.settimeout(None)
+            except OSError:
+                pass
 
     def _route(self) -> None:
         parsed = urlparse(self.path)
@@ -241,14 +346,25 @@ class DPOHandler(BaseHTTPRequestHandler):
             if method == "POST" and action in ("batches", "microbatches", "microbatch", "batch"):
                 ctype = (self.headers.get("Content-Type") or "").lower()
                 if "application/octet-stream" in ctype or ctype.startswith("application/dpo"):
-                    length = int(self.headers.get("Content-Length") or 0)
+                    length = self._content_length()
                     if length <= 0:
                         raise ValidationError("binary batch requires Content-Length > 0")
-                    reader = BinaryReader(self.rfile)
+                    reader = BinaryReader(self.rfile, max_bytes=length)
+                    self._body_remaining = length
                     try:
-                        info = coord.ingest_binary_stream(sid, reader)
+                        info = coord.ingest_binary_pipeline(
+                            sid, reader, allow_trailing=True
+                        )
                     except BinaryError as e:
+                        # Drain whatever is left of the declared body so the
+                        # next request on this keep-alive connection starts
+                        # cleanly, then report 400; state is untouched.
+                        self._drain_after_binary_error(reader)
                         raise ValidationError(str(e))
+                    except DPOError:
+                        self._drain_after_binary_error(reader)
+                        raise
+                    self._body_remaining = reader.remaining or 0
                     self._send_json(200, {"ok": True, **info})
                     return
                 body = self._read_json_body()
@@ -256,7 +372,7 @@ class DPOHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, **info})
                 return
             if method == "POST" and action == "evaluate":
-                body = self._read_json_body() if int(self.headers.get("Content-Length") or 0) > 0 else {}
+                body = self._read_json_body(allow_empty=True)
                 self._send_json(200, coord.evaluate_step(sid, body))
                 return
             if method == "POST" and action == "commit":
@@ -294,19 +410,28 @@ class DPOHandler(BaseHTTPRequestHandler):
         self._dispatch()
 
     def _dispatch(self) -> None:
+        # Track the declared body up front so a route that rejects before (or
+        # without) reading it still leaves the connection framed correctly.
+        try:
+            self._body_remaining = max(self._content_length(), 0)
+        except DPOError:
+            self._body_remaining = 0
+            self.close_connection = True
         try:
             self._route()
         except DPOError as e:
             try:
                 self._error(e)
             except (BrokenPipeError, ConnectionResetError):
-                pass
+                self.close_connection = True
         except Exception as e:  # never crash the server on a bad request
             LOG.exception("unhandled error")
             try:
                 self._send_json(500, {"ok": False, "error": "internal_error", "detail": str(e)})
             except (BrokenPipeError, ConnectionResetError):
-                pass
+                self.close_connection = True
+        finally:
+            self._discard_request_body()
 
 
 def _rss_kb() -> int:

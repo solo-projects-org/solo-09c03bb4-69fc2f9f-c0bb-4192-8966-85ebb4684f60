@@ -13,6 +13,9 @@ python3 tests/verify_anchor.py
 echo "== HTTP lifecycle / invariance / concurrency =="
 python3 tests/verify_lifecycle.py
 
+echo "== HTTP robustness (framing / keep-alive / numeric guards) =="
+python3 tests/verify_robustness.py
+
 echo "== scale smoke (quick) =="
 python3 tests/verify_scale.py --quick
 

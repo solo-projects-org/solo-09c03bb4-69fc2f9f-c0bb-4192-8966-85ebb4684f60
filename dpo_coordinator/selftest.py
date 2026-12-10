@@ -37,6 +37,125 @@ def _check(name: str, cond: bool, detail: str = "") -> bool:
     return cond
 
 
+def large_offset_test() -> bool:
+    """Large common weight offset + tiny lr must not lose the DPO delta.
+
+    W0 = W_ref = [[1e18,10],[1e18,0]]; chosen [[1,2],0] plus zero-mask
+    padding ([9,9],1); rejected ([0,2],1); beta=1, lr=1e-7.  One committed
+    step must leave a post-step delta of exactly 4e-7.
+    """
+    print("\n== large common offset / tiny step ==")
+    coord = Coordinator()
+    coord.set_weights_payload({"weights": [[1e18, 10.0], [1e18, 0.0]]})
+    pair = {"pair_id": 0,
+            "chosen": {"h": [[1.0, 2.0], [9.0, 9.0]], "token_ids": [0, 1], "mask": [1, 0]},
+            "rejected": {"h": [[0.0, 2.0]], "token_ids": [1], "mask": [1]}}
+    sid = coord.open_step({"pair_ids": [0], "beta": 1.0, "lr": 1e-7})["step_id"]
+    coord.ingest_json_batch(sid, {"pairs": [pair]})
+    before = coord.evaluate_step(sid)["pairs"][0]["delta"]
+    coord.commit_step(sid)
+    after = coord.evaluate_pairs({"beta": 1.0, "pairs": [pair]})["pairs"][0]["delta"]
+    ok = True
+    ok &= _check("pre-step delta == 0 at 1e18 offset", abs(before) <= 1e-12, f"delta={before!r}")
+    ok &= _check("post-step delta == 4e-7 (tol 1e-12)", abs(after - 4e-7) <= 1e-12, f"delta={after!r}")
+    ok &= _check("W[0,1] micro-step visible", abs(coord.w_cur[0, 1] - 10.0000001) <= 1e-12,
+                 repr(coord.w_cur[0, 1]))
+    return ok
+
+
+def dedup_padding_empty_test() -> bool:
+    """Retransmit identity is over valid bits only; empty replies are one form."""
+    print("\n== retransmission identity (padding / empty replies) ==")
+    coord = Coordinator()
+    coord.set_weights_payload({"weights": [[1.0, 0.2], [0.3, 0.9], [0.1, -0.4]]})
+    p0 = {"pair_id": 0,
+          "chosen": {"h": [[0.5, 1.0], [9.0, 9.0]], "token_ids": [0, 1], "mask": [1, 0]},
+          "rejected": {"h": [[-0.5, 0.2]], "token_ids": [1], "mask": [1]}}
+    empty = {"pair_id": 1,
+             "chosen": {"h": [], "token_ids": [], "mask": []},
+             "rejected": {"positions": []}}
+    sid = coord.open_step({"pair_ids": [0, 1], "beta": 1.0, "lr": 0.01})["step_id"]
+    ok = _check("initial batch accepted=2",
+                coord.ingest_json_batch(sid, {"pairs": [p0, empty]})["accepted"] == 2)
+
+    padded = {"pair_id": 0,
+              "chosen": {"h": [[0.5, 1.0], [9.0, 9.0], [4.0, 4.0]],
+                         "token_ids": [0, 1, 2], "mask": [1, 0, 0]},
+              "rejected": {"h": [[-0.5, 0.2], [2.0, 2.0]], "token_ids": [1, 0],
+                           "mask": [1, 0]}}
+    info = coord.ingest_json_batch(sid, {"pairs": [padded]})
+    ok &= _check("padding-only retransmit is a duplicate",
+                 info["accepted"] == 0 and info["duplicates"] == 1, str(info))
+
+    # The same pair with a changed *valid* token is a conflict.
+    changed = {"pair_id": 0,
+               "chosen": {"h": [[0.5, 1.0]], "token_ids": [2], "mask": [1]},
+               "rejected": p0["rejected"]}
+    try:
+        coord.ingest_json_batch(sid, {"pairs": [changed]})
+        ok &= _check("valid-bit change rejected as conflict", False)
+    except ConflictError as e:
+        ok &= _check("valid-bit change rejected as conflict", e.code == "conflict", e.code)
+
+    # Empty reply in its various framings is a duplicate of the first one.
+    for variant in ({"h": [], "token_ids": []},
+                    {"h": [], "token_ids": [], "mask": []},
+                    []):
+        info = coord.ingest_json_batch(sid, {"pairs": [{"pair_id": 1,
+                                                        "chosen": variant,
+                                                        "rejected": variant}]})
+        ok &= _check("empty reply cross-framing duplicate",
+                     info["accepted"] == 0 and info["duplicates"] == 1, str(info))
+    ev = coord.evaluate_step(sid, {"pair_ids": [1]})
+    ok &= _check("empty pair evaluates to beta*ln2",
+                 abs(ev["loss"] - 1.0 * float(np.log(2))) < 1e-12, str(ev["loss"]))
+    coord.abort_step(sid)
+    return ok
+
+
+def numeric_guard_test() -> bool:
+    """Non-finite weights / pair results / commits are rejected, state intact."""
+    print("\n== non-finite guards ==")
+    from .store import ValidationError
+
+    ok = True
+    coord = Coordinator()
+    try:
+        coord.set_weights_payload({"weights": [[float("nan"), 0.0], [0.0, 1.0]]})
+        ok &= _check("NaN weights rejected", False)
+    except ValidationError:
+        ok &= _check("NaN weights rejected", True)
+
+    coord.set_weights_payload({"weights": [[1.0, 0.0], [-1.0, 0.0]]})
+    sid = coord.open_step({"pair_ids": [0], "beta": 1.0, "lr": 1.0})["step_id"]
+    huge = {"pair_id": 0,
+            "chosen": {"h": [[1e308, 0.0]], "token_ids": [0], "mask": [1]},
+            "rejected": {"h": [[0.0, 0.0]], "token_ids": [1], "mask": [1]}}
+    try:
+        coord.ingest_json_batch(sid, {"pairs": [huge]})
+        ok &= _check("overflowing logits rejected", False)
+    except ValidationError:
+        ok &= _check("overflowing logits rejected", True)
+    ok &= _check("step untouched after overflow reject",
+                 coord.step is not None and len(coord.step["received"]) == 0)
+
+    good = {"pair_id": 0,
+            "chosen": {"h": [[0.1, 0.2]], "token_ids": [0], "mask": [1]},
+            "rejected": {"h": [[0.3, 0.1]], "token_ids": [1], "mask": [1]}}
+    coord.ingest_json_batch(sid, {"pairs": [good]})
+    before = coord.w_cur.copy()
+    coord.step["grad_sum"][:] = np.inf
+    try:
+        coord.commit_step(sid)
+        ok &= _check("non-finite commit rejected", False)
+    except ValidationError as e:
+        ok &= _check("non-finite commit rejected 4xx", e.status == 400, str(e))
+    ok &= _check("weights untouched after rejected commit", np.array_equal(coord.w_cur, before))
+    ok &= _check("step still open after rejected commit", coord.phase == "open")
+    coord.abort_step(sid)
+    return ok
+
+
 def anchor_test() -> bool:
     print("\n== anchor numeric case ==")
     coord = Coordinator()
@@ -287,6 +406,9 @@ def main() -> int:
         gradient_check_test(),
         lifecycle_test(),
         invariance_test(),
+        large_offset_test(),
+        dedup_padding_empty_test(),
+        numeric_guard_test(),
     ]
     print("\n" + ("ALL SELF-TESTS PASSED" if all(results) else "SOME SELF-TESTS FAILED"))
     return 0 if all(results) else 1
